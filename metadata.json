@@ -1,0 +1,6 @@
+{
+  "name": "Landed-Cost Intelligence",
+  "description": "Deterministic supply chain landed-cost calculation, Incoterms 2020 compliance, multi-scenario sourcing comparison, and sensitivity modeling engine.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
