@@ -10,12 +10,12 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { RotateCcw } from 'lucide-react';
+import { RotateCcw, ShieldAlert } from 'lucide-react';
 import {
   formatDisplayMoney,
   ScenarioComparatorAndSensitivityEngine,
 } from '../core/engine';
-import { ScenarioInput, ScenarioResult, SensitivityParams } from '../core/types';
+import { CalculationStatus, ScenarioInput, ScenarioResult, SensitivityParams } from '../core/types';
 
 interface SensitivityViewProps {
   scenarios: ScenarioInput[];
@@ -45,17 +45,21 @@ export function SensitivityView({
 
   const rows = useMemo(() => {
     if (!scenario) return [];
-    return comparator.runSensitivityAnalysis(scenario, params);
-  }, [scenario, comparator, params]);
+    return comparator.runSensitivityAnalysis(scenario, params, scenarios);
+  }, [scenario, comparator, params, scenarios]);
 
   if (!scenario) return null;
   const baseCurr = scenario.baseCurrency;
+  const isBaselineBlocked =
+    baselineResult.status === CalculationStatus.BLOCKED_MISSING_OR_STALE_RULES;
 
-  const chartData = rows.map((r) => ({
-    parameter: r.parameter,
-    landedImpact: Number(r.landedCostImpact),
-    marginImpact: Number(r.marginImpact),
-  }));
+  const chartData = rows
+    .filter((r) => !r.blocked)
+    .map((r) => ({
+      parameter: r.parameter,
+      landedImpact: Number(r.landedCostImpact),
+      marginImpact: Number(r.marginImpact),
+    }));
 
   const setPctParam = (
     key: 'fxShockPct' | 'freightShockPct' | 'quantityShockPct' | 'priceShockPct',
@@ -74,10 +78,11 @@ export function SensitivityView({
         <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-slate-200">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              Deterministic Sensitivity & Stress Modeling
+              Single-Exposure Sensitivity, Per-SKU Unit Delta & Ranking Flip Analysis
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Re-executes the full Decimal engine across 5 independent macro and operational shocks
+              Re-executes the full Decimal engine across 5 independent macro and operational
+              shocks · Automatically blocks if baseline scenario is non-compliant
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -251,34 +256,65 @@ export function SensitivityView({
         </div>
       </div>
 
+      {/* Blocked Baseline Warning */}
+      {isBaselineBlocked && (
+        <div className="bg-red-50 border border-red-200 rounded-lg p-5">
+          <div className="flex items-center gap-2 text-sm font-semibold text-red-800">
+            <ShieldAlert className="w-4 h-4 shrink-0" />
+            <span>
+              Sensitivity Execution Blocked — Baseline Scenario Has Unresolved Compliance Errors
+            </span>
+          </div>
+          <p className="mt-1.5 text-xs text-red-700">
+            Running shock sensitivity on a blocked scenario would produce misleading 0.00 duty/VAT
+            deltas. Resolve the following baseline compliance errors in the Scenario Workbench
+            first:
+          </p>
+          <ul className="mt-2 space-y-1 text-xs font-mono text-red-800">
+            {baselineResult.validationErrors.map((err, i) => (
+              <li key={i}>• {err}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* Impact Results Table */}
       <div className="bg-white border border-slate-200 rounded-lg">
         <div className="px-6 py-4 border-b border-slate-200">
-          <h3 className="text-base font-semibold text-slate-900">Shock Impact Matrix ({baseCurr})</h3>
+          <h3 className="text-base font-semibold text-slate-900">
+            Shock Impact Matrix, Per-SKU Unit Cost Deltas & Ranking Flip Detection ({baseCurr})
+          </h3>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
-                <th className="py-3 px-6">Shock Parameter</th>
-                <th className="py-3 px-4 text-right">New Landed Cost</th>
-                <th className="py-3 px-4 text-right">Landed Cost Impact</th>
-                <th className="py-3 px-4 text-right">New Gross Margin</th>
-                <th className="py-3 px-6 text-right">Gross Margin Impact</th>
+                <th className="py-3 px-4">Shock Parameter</th>
+                <th className="py-3 px-3 text-right">New Landed Cost</th>
+                <th className="py-3 px-3 text-right">Landed Cost Delta</th>
+                <th className="py-3 px-3 text-right">New Gross Margin</th>
+                <th className="py-3 px-3 text-right">Margin Delta</th>
+                <th className="py-3 px-4">Per-SKU Unit Cost Delta (0.0001 {baseCurr})</th>
+                <th className="py-3 px-4">Portfolio Ranking Flip?</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200 text-sm">
+            <tbody className="divide-y divide-slate-200 text-xs">
               {rows.map((r) => {
                 const costDelta = Number(r.landedCostImpact);
                 const marginDelta = Number(r.marginImpact);
                 return (
                   <tr key={r.id} className="hover:bg-slate-50/60">
-                    <td className="py-3.5 px-6 font-medium text-slate-900">{r.parameter}</td>
-                    <td className="py-3.5 px-4 text-right font-mono tabular-nums text-slate-800">
-                      {formatDisplayMoney(r.newEconomicLandedCost, baseCurr)}
+                    <td className="py-3.5 px-4 font-medium text-slate-900">
+                      <div>{r.parameter}</div>
+                      {r.blockReason && (
+                        <div className="text-red-700 font-mono mt-0.5">{r.blockReason}</div>
+                      )}
+                    </td>
+                    <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-800">
+                      {r.blocked ? 'BLOCKED' : formatDisplayMoney(r.newEconomicLandedCost, baseCurr)}
                     </td>
                     <td
-                      className={`py-3.5 px-4 text-right font-mono tabular-nums font-semibold ${
+                      className={`py-3.5 px-3 text-right font-mono tabular-nums font-semibold ${
                         costDelta > 0
                           ? 'text-red-700'
                           : costDelta < 0
@@ -286,13 +322,14 @@ export function SensitivityView({
                           : 'text-slate-600'
                       }`}
                     >
-                      {costDelta > 0 ? '+' : ''}
-                      {formatDisplayMoney(r.landedCostImpact, baseCurr)}
+                      {r.blocked
+                        ? '—'
+                        : `${costDelta > 0 ? '+' : ''}${formatDisplayMoney(r.landedCostImpact, baseCurr)}`}
                     </td>
-                    <td className="py-3.5 px-4 text-right font-mono tabular-nums text-slate-800">
-                      {formatDisplayMoney(r.newGrossMargin, baseCurr)}
+                    <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-800">
+                      {r.blocked ? 'BLOCKED' : formatDisplayMoney(r.newGrossMargin, baseCurr)}
                     </td>
-                    <td className="py-3.5 px-6 text-right font-mono tabular-nums">
+                    <td className="py-3.5 px-3 text-right font-mono tabular-nums">
                       <span
                         className={
                           marginDelta < 0
@@ -302,13 +339,56 @@ export function SensitivityView({
                             : 'text-slate-600'
                         }
                       >
-                        {marginDelta > 0 ? '+' : ''}
-                        {formatDisplayMoney(r.marginImpact, baseCurr)}
+                        {r.blocked
+                          ? '—'
+                          : `${marginDelta > 0 ? '+' : ''}${formatDisplayMoney(r.marginImpact, baseCurr)}`}
                       </span>
                       {r.marginNote && (
                         <div className="text-[11px] font-sans text-slate-500 mt-0.5">
                           {r.marginNote}
                         </div>
+                      )}
+                    </td>
+                    <td className="py-3.5 px-4 font-mono">
+                      {r.skuUnitCostDeltas.length === 0 ? (
+                        <span className="text-slate-400">—</span>
+                      ) : (
+                        <div className="space-y-0.5">
+                          {r.skuUnitCostDeltas.map((d) => {
+                            const dNum = Number(d.deltaUnitCost);
+                            return (
+                              <div key={d.skuCode} className="whitespace-nowrap">
+                                <span className="text-slate-700 font-semibold">{d.skuCode}:</span>{' '}
+                                <span className="text-slate-600">{d.shockedUnitCost}</span>{' '}
+                                <span
+                                  className={
+                                    dNum > 0
+                                      ? 'text-red-700'
+                                      : dNum < 0
+                                      ? 'text-emerald-700'
+                                      : 'text-slate-500'
+                                  }
+                                >
+                                  ({dNum > 0 ? '+' : ''}
+                                  {d.deltaUnitCost})
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3.5 px-4">
+                      {r.blocked ? (
+                        <span className="text-red-700 font-medium">Blocked</span>
+                      ) : r.flipsPreferredScenario ? (
+                        <span className="text-amber-700 font-semibold">
+                          Flips Leader → {r.newPreferredScenarioId}
+                        </span>
+                      ) : (
+                        <span className="text-slate-600">
+                          Rank Unchanged ({r.newPreferredScenarioId || 'Current'})
+                        </span>
                       )}
                     </td>
                   </tr>
@@ -320,60 +400,62 @@ export function SensitivityView({
       </div>
 
       {/* Horizontal Tornado Impact Chart */}
-      <div className="bg-white border border-slate-200 rounded-lg p-6">
-        <h3 className="text-base font-semibold text-slate-900">
-          Landed Cost Delta by Risk Factor ({baseCurr})
-        </h3>
-        <p className="text-xs text-slate-500 mt-0.5 mb-5">
-          Positive values indicate cost increase; negative values indicate cost reduction relative to
-          baseline.
-        </p>
-        <div className="h-[280px] w-full">
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart
-              data={chartData}
-              layout="vertical"
-              margin={{ top: 8, right: 32, left: 24, bottom: 8 }}
-            >
-              <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" horizontal={false} />
-              <XAxis
-                type="number"
-                tick={{ fill: '#475569', fontSize: 12, fontFamily: 'IBM Plex Mono' }}
-                tickFormatter={(v: number) => `${v >= 0 ? '+' : ''}${(v / 1000).toFixed(1)}k`}
-              />
-              <YAxis
-                type="category"
-                dataKey="parameter"
-                width={210}
-                tick={{ fill: '#334155', fontSize: 12 }}
-                axisLine={false}
-                tickLine={false}
-              />
-              <ReferenceLine x={0} stroke="#64748B" />
-              <Tooltip
-                formatter={(value: unknown) => [
-                  `${Number(value ?? 0) >= 0 ? '+' : ''}${formatDisplayMoney(String(value ?? 0), baseCurr)} ${baseCurr}`,
-                  'Cost Impact',
-                ]}
-                contentStyle={{
-                  borderRadius: '6px',
-                  border: '1px solid #CBD5E1',
-                  fontFamily: 'IBM Plex Mono',
-                  fontSize: '12px',
-                }}
-              />
-              <Bar dataKey="landedImpact" radius={[0, 4, 4, 0]}>
-                {chartData.map((entry, index) => (
-                  <Cell
-                    key={`cell-${index}`}
-                    fill={entry.landedImpact > 0 ? '#DC2626' : '#16A34A'}
-                  />
-                ))}
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
+      {!isBaselineBlocked && (
+        <div className="bg-white border border-slate-200 rounded-lg p-6">
+          <h3 className="text-base font-semibold text-slate-900">
+            Landed Cost Delta by Risk Factor ({baseCurr})
+          </h3>
+          <p className="text-xs text-slate-500 mt-0.5 mb-5">
+            Positive values indicate cost increase; negative values indicate cost reduction relative
+            to baseline.
+          </p>
+          <div className="h-[280px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart
+                data={chartData}
+                layout="vertical"
+                margin={{ top: 8, right: 32, left: 24, bottom: 8 }}
+              >
+                <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" horizontal={false} />
+                <XAxis
+                  type="number"
+                  tick={{ fill: '#475569', fontSize: 12, fontFamily: 'IBM Plex Mono' }}
+                  tickFormatter={(v: number) => `${v >= 0 ? '+' : ''}${(v / 1000).toFixed(1)}k`}
+                />
+                <YAxis
+                  type="category"
+                  dataKey="parameter"
+                  width={210}
+                  tick={{ fill: '#334155', fontSize: 12 }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <ReferenceLine x={0} stroke="#64748B" />
+                <Tooltip
+                  formatter={(value: unknown) => [
+                    `${Number(value ?? 0) >= 0 ? '+' : ''}${formatDisplayMoney(String(value ?? 0), baseCurr)} ${baseCurr}`,
+                    'Cost Impact',
+                  ]}
+                  contentStyle={{
+                    borderRadius: '6px',
+                    border: '1px solid #CBD5E1',
+                    fontFamily: 'IBM Plex Mono',
+                    fontSize: '12px',
+                  }}
+                />
+                <Bar dataKey="landedImpact" radius={[0, 4, 4, 0]}>
+                  {chartData.map((entry, index) => (
+                    <Cell
+                      key={`cell-${index}`}
+                      fill={entry.landedImpact > 0 ? '#DC2626' : '#16A34A'}
+                    />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

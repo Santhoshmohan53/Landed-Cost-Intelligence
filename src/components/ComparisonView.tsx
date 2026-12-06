@@ -9,21 +9,25 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowRight, Plus } from 'lucide-react';
+import { ArrowRight, FileSpreadsheet, Info, Plus } from 'lucide-react';
 import { formatDisplayMoney } from '../core/engine';
 import { CalculationStatus, ComparisonSummary } from '../core/types';
 import { CalculationStatusText, RiskBandText } from './StatusText';
 
 interface ComparisonViewProps {
   comparison: ComparisonSummary;
+  hasSyntheticScenarios: boolean;
   onSelectScenario: (scenarioId: string) => void;
   onCreateScenario: () => void;
+  onOpenQuotationIntake: () => void;
 }
 
 export function ComparisonView({
   comparison,
+  hasSyntheticScenarios,
   onSelectScenario,
   onCreateScenario,
+  onOpenQuotationIntake,
 }: ComparisonViewProps) {
   const [chartMode, setChartMode] = useState<'composition' | 'cashflow'>('composition');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'VALID_ONLY' | 'BLOCKED'>('ALL');
@@ -57,7 +61,7 @@ export function ComparisonView({
       fullName: row.scenarioName,
       Merchandise: Number(row.merchandiseBase),
       'Logistics Charges': Number(row.allocatedChargesBase),
-      'Duty & Excise': Number(row.dutyAndExciseBase),
+      'UAE Customs Duty': Number(row.dutyAndExciseBase),
       'Delay Penalty': Number(row.delayPenaltyBase),
       'Economic Landed': Number(row.economicLandedCostBase),
       'Border Cash Outlay': Number(row.cashOutlayBase),
@@ -70,22 +74,56 @@ export function ComparisonView({
       <div className="bg-white border border-slate-200 rounded-lg p-12 text-center">
         <h2 className="text-lg font-semibold text-slate-900">No sourcing scenarios configured</h2>
         <p className="text-sm text-slate-600 mt-2 max-w-md mx-auto">
-          Add procurement scenarios to compare supplier merchandise prices, Incoterms 2020 freight
-          obligations, customs duties, recoverable VAT cash outlay, and lead-time delay risk.
+          Import a supplier quotation CSV or create a procurement scenario to compare supplier
+          merchandise prices, Incoterms 2020 freight obligations, UAE customs duties, FTA import
+          VAT treatments, and lead-time delay risk.
         </p>
-        <button
-          onClick={onCreateScenario}
-          className="mt-6 inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Create First Scenario</span>
-        </button>
+        <div className="mt-6 flex items-center justify-center gap-3">
+          <button
+            onClick={onOpenQuotationIntake}
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            <span>Import Supplier Quotation CSV</span>
+          </button>
+          <button
+            onClick={onCreateScenario}
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Create Manual Scenario</span>
+          </button>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
+      {/* Capability Honesty Notice for Synthetic Benchmark Data */}
+      {hasSyntheticScenarios && (
+        <div className="bg-amber-50/90 border border-amber-200 rounded-lg px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2.5 text-amber-900">
+            <Info className="w-4 h-4 shrink-0 text-amber-700" />
+            <span>
+              <strong>Data Provenance Disclosure:</strong> Default startup scenarios are labeled{' '}
+              <span className="font-mono font-semibold">
+                Synthetic Demonstration Data (Pending User Quotation Import)
+              </span>
+              . Use the Quotation Intake Pipeline to import and hash real supplier quotation files.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenQuotationIntake}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-900 bg-white border border-amber-300 rounded-md hover:bg-amber-100 whitespace-nowrap"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            <span>Import Supplier Quote CSV</span>
+          </button>
+        </div>
+      )}
+
       {/* Executive Decision Summary Strip */}
       <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-lg p-5">
@@ -117,7 +155,7 @@ export function ComparisonView({
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg p-5">
-          <div className="text-xs font-medium text-slate-500">Border Cash Outlay Spread</div>
+          <div className="text-xs font-medium text-slate-500">Border Cash Outlay (Lowest Econ.)</div>
           <div className="mt-2 text-2xl font-semibold font-mono tabular-nums text-slate-900">
             {bestEconRow
               ? `${formatDisplayMoney(bestEconRow.cashOutlayBase, baseCurrency)} ${baseCurrency}`
@@ -125,7 +163,9 @@ export function ComparisonView({
           </div>
           <div className="mt-1.5 text-xs text-slate-600">
             {bestEconRow
-              ? `Includes ${formatDisplayMoney(bestEconRow.recoverableVatBase, baseCurrency)} ${baseCurrency} recoverable VAT`
+              ? Number(bestEconRow.recoverableVatBase) > 0
+                ? `Includes ${formatDisplayMoney(bestEconRow.recoverableVatBase, baseCurrency)} ${baseCurrency} border recoverable VAT`
+                : `Deferred reverse-charge VAT: ${formatDisplayMoney(bestEconRow.deferredReverseChargeVatBase, baseCurrency)} ${baseCurrency}`
               : 'Working capital required at customs'}
           </div>
         </div>
@@ -152,16 +192,28 @@ export function ComparisonView({
         </div>
       </section>
 
+      {/* Explainable Commercial Trade-Off Narrative */}
+      <section className="bg-white border border-slate-200 rounded-lg p-5">
+        <div className="text-xs font-semibold text-slate-900 uppercase tracking-wider">
+          Explainable Procurement Trade-Off Analysis & Recommendation Qualification
+        </div>
+        <ul className="mt-2.5 space-y-1.5 text-xs text-slate-700 leading-relaxed">
+          {comparison.tradeOffNarrative.map((line, idx) => (
+            <li key={idx}>• {line}</li>
+          ))}
+        </ul>
+      </section>
+
       {/* Side-by-Side Scenario Comparison Matrix */}
       <section className="bg-white border border-slate-200 rounded-lg">
         <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              Multi-Scenario Sourcing Comparison
+              Multi-Scenario Sourcing Comparison Matrix
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Deterministic Decimal evaluation in {baseCurrency} · Click any scenario to inspect
-              SKU breakdown or edit inputs
+              SKU breakdown, UAE VAT treatment, or Bayan actuals variance
             </p>
           </div>
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
@@ -196,7 +248,7 @@ export function ComparisonView({
                 <th className="py-3 px-3 whitespace-nowrap">Route / Term</th>
                 <th className="py-3 px-3 text-right whitespace-nowrap">Merchandise</th>
                 <th className="py-3 px-3 text-right whitespace-nowrap">Charges</th>
-                <th className="py-3 px-3 text-right whitespace-nowrap">Duty & Tax</th>
+                <th className="py-3 px-3 text-right whitespace-nowrap">UAE Duty</th>
                 <th className="py-3 px-3 text-right whitespace-nowrap">Econ. Landed</th>
                 <th className="py-3 px-3 text-right whitespace-nowrap">Cash Outlay</th>
                 <th className="py-3 px-3 text-right whitespace-nowrap">GM %</th>
@@ -208,8 +260,10 @@ export function ComparisonView({
             </thead>
             <tbody className="divide-y divide-slate-200 text-sm">
               {filteredScenarios.map((row) => {
-                const isBestEcon = row.scenarioId === comparison.recommendedLowestLandedCostScenario;
-                const isBestRisk = row.scenarioId === comparison.recommendedLowestRiskAdjustedScenario;
+                const isBestEcon =
+                  row.scenarioId === comparison.recommendedLowestLandedCostScenario;
+                const isBestRisk =
+                  row.scenarioId === comparison.recommendedLowestRiskAdjustedScenario;
                 return (
                   <tr
                     key={row.scenarioId}
@@ -221,7 +275,9 @@ export function ComparisonView({
                       <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5 truncate">
                         <span>{row.supplier}</span>
                         <span aria-hidden="true">·</span>
-                        <span className="font-mono text-[11px]">{row.deterministicHash.slice(0, 10)}</span>
+                        <span className="font-mono text-[11px]">
+                          {row.deterministicHash.slice(0, 10)}
+                        </span>
                         {isBestEcon && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -375,7 +431,7 @@ export function ComparisonView({
                 <Legend wrapperStyle={{ fontSize: '12px', paddingTop: '12px' }} />
                 <Bar dataKey="Merchandise" stackId="a" fill="#0F172A" />
                 <Bar dataKey="Logistics Charges" stackId="a" fill="#2563EB" />
-                <Bar dataKey="Duty & Excise" stackId="a" fill="#D97706" />
+                <Bar dataKey="UAE Customs Duty" stackId="a" fill="#D97706" />
                 <Bar dataKey="Delay Penalty" stackId="a" fill="#94A3B8" radius={[4, 4, 0, 0]} />
               </BarChart>
             ) : (

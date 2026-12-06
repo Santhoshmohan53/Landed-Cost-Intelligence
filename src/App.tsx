@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
   BookOpen,
   Download,
+  FileSpreadsheet,
   Menu,
   Plus,
   RotateCcw,
@@ -23,14 +24,17 @@ import {
   AllocationMethod,
   ChargeCategory,
   ChargeTreatment,
+  ImporterVatTreatment,
   Incoterm2020,
   InputClassification,
+  RuleLifecycleStatus,
   ScenarioInput,
   ScenarioResult,
   TariffRule,
   TransportMode,
 } from './core/types';
 import { ComparisonView } from './components/ComparisonView';
+import { QuotationIntakeView } from './components/QuotationIntakeView';
 import { ScenarioWorkbench } from './components/ScenarioWorkbench';
 import { SensitivityView } from './components/SensitivityView';
 import { TariffRulesView } from './components/TariffRulesView';
@@ -39,22 +43,24 @@ import { ErpAdaptersView } from './components/ErpAdaptersView';
 
 type NavSection =
   | 'comparison'
+  | 'intake'
   | 'workbench'
   | 'sensitivity'
   | 'rules'
   | 'audit'
   | 'erp';
 
-const STORAGE_SCENARIOS_KEY = 'lci_scenarios_v1';
-const STORAGE_RULES_KEY = 'lci_tariff_rules_v1';
+const STORAGE_SCENARIOS_KEY = 'lci_scenarios_uae_v2';
+const STORAGE_RULES_KEY = 'lci_tariff_rules_uae_v2';
 
 const NAV_ITEMS: { id: NavSection; label: string; icon: typeof BarChart3 }[] = [
   { id: 'comparison', label: 'Comparison Overview', icon: BarChart3 },
+  { id: 'intake', label: 'Quotation Intake (CSV)', icon: FileSpreadsheet },
   { id: 'workbench', label: 'Scenario Workbench', icon: SlidersHorizontal },
   { id: 'sensitivity', label: 'Sensitivity Modeling', icon: Activity },
-  { id: 'rules', label: 'Tariff Rule Packs', icon: BookOpen },
-  { id: 'audit', label: 'Quality Gates & Audit', icon: ShieldCheck },
-  { id: 'erp', label: 'ERP Adapters', icon: Workflow },
+  { id: 'rules', label: 'UAE Tariff Governance', icon: BookOpen },
+  { id: 'audit', label: '24-Gate Audit & Backup', icon: ShieldCheck },
+  { id: 'erp', label: 'Stage 2 ERP & UAE Matrix', icon: Workflow },
 ];
 
 function loadInitialScenarios(): ScenarioInput[] {
@@ -96,22 +102,64 @@ export default function App() {
   const [selectedScenarioId, setSelectedScenarioId] = useState<string>(
     () => scenarios[0]?.scenarioId ?? 'SCEN-A-CN-FOB-SEA'
   );
+  const [lastPersistedAt, setLastPersistedAt] = useState<string | null>(null);
+  const hydratedFromServerRef = useRef(false);
 
+  // Hydrate from local Node/Express on-disk database on initial mount
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/v1/storage/state')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        if (Array.isArray(data.scenarios) && data.scenarios.length > 0) {
+          setScenarios(data.scenarios);
+        }
+        if (Array.isArray(data.tariffRules) && data.tariffRules.length > 0) {
+          setTariffRules(data.tariffRules);
+        }
+        if (data.updatedAt) {
+          setLastPersistedAt(new Date(data.updatedAt).toLocaleTimeString());
+        }
+        hydratedFromServerRef.current = true;
+      })
+      .catch(() => {
+        hydratedFromServerRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Persist changes to both local on-disk database and browser offline cache
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_SCENARIOS_KEY, JSON.stringify(scenarios));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [scenarios]);
-
-  useEffect(() => {
-    try {
       localStorage.setItem(STORAGE_RULES_KEY, JSON.stringify(tariffRules));
     } catch {
       // Ignore storage quota errors
     }
-  }, [tariffRules]);
+
+    if (!hydratedFromServerRef.current) return;
+
+    fetch('/api/v1/storage/state', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'LandedCostWorkbench',
+      },
+      body: JSON.stringify({ scenarios, tariffRules }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res) => {
+        if (res?.updatedAt) {
+          setLastPersistedAt(new Date(res.updatedAt).toLocaleTimeString());
+        }
+      })
+      .catch(() => {
+        // Offline cache already updated
+      });
+  }, [scenarios, tariffRules]);
 
   const { comparator, comparison } = useMemo(() => {
     const registry = new TariffRuleRegistry(tariffRules);
@@ -127,6 +175,8 @@ export default function App() {
     comparison.detailedResults.find((r) => r.scenarioId === activeScenario?.scenarioId) ??
     comparison.detailedResults[0];
 
+  const hasSyntheticScenarios = scenarios.some((s) => Boolean(s.isSyntheticDemoData));
+
   const handleSelectAndInspect = (scenarioId: string) => {
     setSelectedScenarioId(scenarioId);
     setActiveNav('workbench');
@@ -136,6 +186,20 @@ export default function App() {
     setScenarios((prev) =>
       prev.map((s) => (s.scenarioId === updated.scenarioId ? updated : s))
     );
+  };
+
+  const handleConfirmImportedScenario = (importedScenario: ScenarioInput) => {
+    setScenarios((prev) => {
+      const exists = prev.some((s) => s.scenarioId === importedScenario.scenarioId);
+      if (exists) {
+        return prev.map((s) =>
+          s.scenarioId === importedScenario.scenarioId ? importedScenario : s
+        );
+      }
+      return [...prev, importedScenario];
+    });
+    setSelectedScenarioId(importedScenario.scenarioId);
+    setActiveNav('workbench');
   };
 
   const handleCreateScenario = () => {
@@ -153,8 +217,12 @@ export default function App() {
       destinationCountry: 'AE',
       regime: 'STANDARD_IMPORT',
       incoterm: Incoterm2020.FOB,
+      namedIncotermPlace: 'Jebel Ali Port, Dubai',
       transportMode: TransportMode.SEA_FCL,
       recoverableVat: true,
+      importerVatTreatment: ImporterVatTreatment.UAE_VAT_REGISTERED_REVERSE_CHARGE,
+      importerTrn: '100293847500003',
+      isSyntheticDemoData: false,
       skuLines: [
         {
           lineId: 'L1',
@@ -162,12 +230,16 @@ export default function App() {
           description: 'Industrial Centrifugal Pump 500m3/h',
           hsCode: '8413.70',
           hsCodeVerified: true,
+          uom: 'EA',
           quantity: '20',
           unitSupplierPrice: '1180.00',
           supplierCurrency: 'USD',
           unitGrossWeightKg: '140.0',
           unitVolumeCbm: '0.65',
           targetSellingPriceBase: '6800.00',
+          skuOriginCountry: 'CN',
+          hsClassificationEvidence: 'Preliminary RFQ Lookup',
+          certificateOfOriginVerified: true,
           priceProvenance: {
             classification: InputClassification.USER_ASSUMPTION,
             sourceName: 'Preliminary RFQ Estimate',
@@ -211,6 +283,9 @@ export default function App() {
           fromCurrency: 'USD',
           toCurrency: 'AED',
           rate: '3.6725',
+          ratePurpose: 'BOTH',
+          maxStalenessDays: 90,
+          lifecycleStatus: RuleLifecycleStatus.ACTIVE,
           provenance: {
             classification: InputClassification.VERIFIED,
             sourceName: 'UAE Central Bank Peg',
@@ -221,6 +296,9 @@ export default function App() {
           fromCurrency: 'EUR',
           toCurrency: 'AED',
           rate: '3.9850',
+          ratePurpose: 'BOTH',
+          maxStalenessDays: 90,
+          lifecycleStatus: RuleLifecycleStatus.ACTIVE,
           provenance: {
             classification: InputClassification.VERIFIED,
             sourceName: 'ECB Spot Reference',
@@ -255,6 +333,7 @@ export default function App() {
       ...JSON.parse(JSON.stringify(source)),
       scenarioId: copyId,
       scenarioName: `${source.scenarioName} (Copy)`,
+      isSyntheticDemoData: false,
     };
     setScenarios((prev) => [...prev, copy]);
     setSelectedScenarioId(copyId);
@@ -271,6 +350,23 @@ export default function App() {
 
   const handleAddTariffRule = (rule: TariffRule) => {
     setTariffRules((prev) => [rule, ...prev]);
+  };
+
+  const handleUpdateTariffRule = (updatedRule: TariffRule) => {
+    setTariffRules((prev) =>
+      prev.map((r) => (r.ruleId === updatedRule.ruleId ? updatedRule : r))
+    );
+  };
+
+  const handleRestoreBackup = (
+    restoredScenarios: ScenarioInput[],
+    restoredRules: TariffRule[]
+  ) => {
+    setScenarios(restoredScenarios);
+    setTariffRules(restoredRules);
+    if (restoredScenarios[0]) {
+      setSelectedScenarioId(restoredScenarios[0].scenarioId);
+    }
   };
 
   const handleResetDefaults = () => {
@@ -307,7 +403,7 @@ export default function App() {
 
       {/* Left Sidebar Navigation */}
       <aside
-        className={`fixed lg:sticky top-0 left-0 z-40 h-screen w-[252px] shrink-0 bg-white border-r border-slate-200 flex flex-col transition-transform duration-150 ${
+        className={`fixed lg:sticky top-0 left-0 z-40 h-screen w-[256px] shrink-0 bg-white border-r border-slate-200 flex flex-col transition-transform duration-150 ${
           mobileMenuOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
         }`}
       >
@@ -357,14 +453,14 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200">
+        <div className="p-4 border-t border-slate-200 space-y-2">
           <button
             type="button"
             onClick={handleResetDefaults}
             className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-slate-600 bg-slate-50 border border-slate-200 rounded-md hover:bg-slate-100 hover:text-slate-900 transition-colors whitespace-nowrap"
           >
             <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-            <span>Reset Golden Scenarios</span>
+            <span>Reset Synthetic Benchmark</span>
           </button>
         </div>
       </aside>
@@ -384,7 +480,7 @@ export default function App() {
             </button>
             <div className="flex items-center gap-2 text-sm min-w-0 truncate">
               <span className="text-slate-500 hidden sm:inline whitespace-nowrap">
-                Supply Chain Decision Engine
+                UAE Landed-Cost Decision Engine
               </span>
               <span className="text-slate-300 hidden sm:inline" aria-hidden="true">
                 /
@@ -406,11 +502,11 @@ export default function App() {
             )}
             <button
               type="button"
-              onClick={handleCreateScenario}
+              onClick={() => setActiveNav('intake')}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>New Scenario</span>
+              <span>Import Quotation CSV</span>
             </button>
           </div>
         </header>
@@ -420,9 +516,15 @@ export default function App() {
           {activeNav === 'comparison' && (
             <ComparisonView
               comparison={comparison}
+              hasSyntheticScenarios={hasSyntheticScenarios}
               onSelectScenario={handleSelectAndInspect}
               onCreateScenario={handleCreateScenario}
+              onOpenQuotationIntake={() => setActiveNav('intake')}
             />
+          )}
+
+          {activeNav === 'intake' && (
+            <QuotationIntakeView onConfirmImportedScenario={handleConfirmImportedScenario} />
           )}
 
           {activeNav === 'workbench' && activeScenario && activeResult && (
@@ -431,6 +533,7 @@ export default function App() {
               selectedScenarioId={activeScenario.scenarioId}
               onSelectScenario={setSelectedScenarioId}
               selectedResult={activeResult}
+              comparator={comparator}
               onUpdateScenario={handleUpdateScenario}
               onDuplicateScenario={handleDuplicateScenario}
               onDeleteScenario={handleDeleteScenario}
@@ -449,14 +552,21 @@ export default function App() {
           )}
 
           {activeNav === 'rules' && (
-            <TariffRulesView rules={tariffRules} onAddRule={handleAddTariffRule} />
+            <TariffRulesView
+              rules={tariffRules}
+              onAddRule={handleAddTariffRule}
+              onUpdateRule={handleUpdateTariffRule}
+            />
           )}
 
           {activeNav === 'audit' && (
             <QualityAuditView
               scenarios={scenarios}
+              tariffRules={tariffRules}
               results={comparison.detailedResults}
+              lastPersistedAt={lastPersistedAt}
               onDownloadCsv={handleDownloadCsv}
+              onRestoreBackup={handleRestoreBackup}
             />
           )}
 

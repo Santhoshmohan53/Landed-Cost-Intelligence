@@ -1,5 +1,6 @@
 import Decimal from 'decimal.js';
 import {
+  ActualSettlementRecord,
   AllocationMethod,
   AuditLogEntry,
   CalculationStatus,
@@ -9,20 +10,27 @@ import {
   ComparisonRow,
   ComparisonSummary,
   CURRENCY_DECIMALS,
+  CustomsTariffDataProvider,
   CustomsValuationBasis,
   FOB_CUSTOMS_ADDABLE_CATEGORIES,
   FXRateEntry,
+  FXRatePurpose,
+  ImporterVatTreatment,
   INCOTERM_2020_MATRIX,
   InputClassification,
   ProvenanceMeta,
   RiskEvaluationResult,
+  RuleLifecycleStatus,
   ScenarioInput,
   ScenarioResult,
   SensitivityParams,
   SensitivityRow,
+  SensitivitySkuUnitDelta,
   SKULineInput,
   SKULineResult,
   TariffRule,
+  VarianceLineComparison,
+  VarianceReconciliationReport,
 } from './types';
 import { canonicalJsonStringify, sha256Hex } from './sha256';
 
@@ -89,6 +97,20 @@ export function formatDisplayMoney(value: string, currency?: string): string {
   return fracPart !== undefined ? `${formattedInt}.${fracPart}` : formattedInt;
 }
 
+export function isValidIsoDate(dateStr: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return false;
+  }
+  const parsed = Date.parse(`${dateStr}T00:00:00Z`);
+  return !Number.isNaN(parsed);
+}
+
+export function daysBetweenIsoDates(earlierDate: string, laterDate: string): number {
+  const t1 = Date.parse(`${earlierDate}T00:00:00Z`);
+  const t2 = Date.parse(`${laterDate}T00:00:00Z`);
+  return Math.round((t2 - t1) / 86400000);
+}
+
 export class TariffRuleRegistry {
   private readonly rules: TariffRule[];
 
@@ -113,7 +135,7 @@ export class TariffRuleRegistry {
     const regimeUpper = regime.toUpperCase().trim();
     const hsTrim = hsCode.trim();
 
-    const candidates = this.rules.filter(
+    const allMatching = this.rules.filter(
       (r) =>
         r.destinationCountry.toUpperCase() === destUpper &&
         r.hsCode.trim() === hsTrim &&
@@ -121,15 +143,28 @@ export class TariffRuleRegistry {
         (r.originCountry.toUpperCase() === origUpper || r.originCountry === '*')
     );
 
-    if (candidates.length === 0) {
+    if (allMatching.length === 0) {
       errors.push(
         `MISSING_RULE: No tariff rule found for dest=${destUpper}, hs_code=${hsTrim}, origin=${origUpper}, regime=${regimeUpper}.`
       );
       return { rule: null, errors };
     }
 
-    const specific = candidates.filter((r) => r.originCountry.toUpperCase() === origUpper);
-    const selected = specific.length > 0 ? specific[0] : candidates[0];
+    const activeCandidates = allMatching.filter((r) => {
+      const st = r.lifecycleStatus ?? RuleLifecycleStatus.ACTIVE;
+      return st === RuleLifecycleStatus.ACTIVE || st === RuleLifecycleStatus.APPROVED;
+    });
+
+    if (activeCandidates.length === 0) {
+      const firstInactive = allMatching[0];
+      errors.push(
+        `INACTIVE_RULE_STATE: Matching rule ${firstInactive.ruleId} is in lifecycle status ${firstInactive.lifecycleStatus} and is not ACTIVE/APPROVED.`
+      );
+      return { rule: null, errors };
+    }
+
+    const specific = activeCandidates.filter((r) => r.originCountry.toUpperCase() === origUpper);
+    const selected = specific.length > 0 ? specific[0] : activeCandidates[0];
 
     const prov = selected.provenance;
     if (prov.effectiveFrom && calculationDate < prov.effectiveFrom) {
@@ -158,12 +193,17 @@ export class TariffRuleRegistry {
       return { rule: null, errors };
     }
 
+    if (!prov.sourceName || prov.sourceName.trim() === '') {
+      errors.push(`MISSING_RULE_EVIDENCE: Rule ${selected.ruleId} has no authority sourceName.`);
+      return { rule: null, errors };
+    }
+
     return { rule: selected, errors };
   }
 }
 
 export class LandedCostEngine {
-  static readonly ENGINE_VERSION = '1.0.0-STAGE1';
+  static readonly ENGINE_VERSION = '1.1.0-STAGE1-UAE';
   private readonly ruleRegistry: TariffRuleRegistry;
 
   constructor(ruleRegistry: TariffRuleRegistry) {
@@ -174,31 +214,71 @@ export class LandedCostEngine {
     amount: Decimal,
     fromCurr: string,
     toCurr: string,
+    purpose: 'COMMERCIAL' | 'CUSTOMS',
     fxMap: Map<string, FXRateEntry>,
-    validationErrors: string[]
+    calculationDate: string,
+    validationErrors: string[],
+    checkedFxKeys: Set<string>
   ): Decimal {
     const fC = fromCurr.toUpperCase().trim();
     const tC = toCurr.toUpperCase().trim();
     if (fC === tC) {
       return amount;
     }
-    const key = `${fC}->${tC}`;
-    const entry = fxMap.get(key);
+
+    const specificKey = `${fC}->${tC}:${purpose}`;
+    const fallbackKey = `${fC}->${tC}:BOTH`;
+    const entry = fxMap.get(specificKey) ?? fxMap.get(fallbackKey);
+
     if (!entry) {
-      validationErrors.push(`MISSING_FX_RATE: No FX rate provided for ${fC} -> ${tC}.`);
+      const errMsg = `MISSING_FX_RATE: No FX rate provided for ${fC} -> ${tC} (${purpose}).`;
+      if (!validationErrors.includes(errMsg)) {
+        validationErrors.push(errMsg);
+      }
       return new Decimal(0);
     }
+
+    const usedKey = fxMap.has(specificKey) ? specificKey : fallbackKey;
+    if (!checkedFxKeys.has(usedKey)) {
+      checkedFxKeys.add(usedKey);
+
+      const st = entry.lifecycleStatus ?? RuleLifecycleStatus.ACTIVE;
+      if (st !== RuleLifecycleStatus.ACTIVE && st !== RuleLifecycleStatus.APPROVED) {
+        validationErrors.push(
+          `INACTIVE_FX_STATE: FX rate ${fC} -> ${tC} (${entry.ratePurpose ?? 'BOTH'}) is in status ${st}.`
+        );
+      }
+
+      if (isValidIsoDate(calculationDate) && isValidIsoDate(entry.provenance.sourceDate)) {
+        const diffDays = daysBetweenIsoDates(entry.provenance.sourceDate, calculationDate);
+        const maxStale = entry.maxStalenessDays ?? 90;
+        if (diffDays < 0) {
+          validationErrors.push(
+            `FUTURE_DATED_FX_RATE: FX rate ${fC} -> ${tC} sourceDate ${entry.provenance.sourceDate} is after calculationDate ${calculationDate}.`
+          );
+        } else if (diffDays > maxStale) {
+          validationErrors.push(
+            `STALE_FX_RATE: FX rate ${fC} -> ${tC} from ${entry.provenance.sourceDate} is ${diffDays} days old on ${calculationDate} (max allowed ${maxStale} days).`
+          );
+        }
+      }
+    }
+
     let rateDec: Decimal;
     try {
       rateDec = toDec(entry.rate);
     } catch {
-      validationErrors.push(`INVALID_FX_RATE: FX rate ${fC} -> ${tC} is malformed.`);
+      const errMsg = `INVALID_FX_RATE: FX rate ${fC} -> ${tC} is malformed.`;
+      if (!validationErrors.includes(errMsg)) {
+        validationErrors.push(errMsg);
+      }
       return new Decimal(0);
     }
     if (entry.provenance.classification === InputClassification.MISSING || rateDec.lte(0)) {
-      validationErrors.push(
-        `INVALID_FX_RATE: FX rate ${fC} -> ${tC} is missing or non-positive.`
-      );
+      const errMsg = `INVALID_FX_RATE: FX rate ${fC} -> ${tC} is missing or non-positive.`;
+      if (!validationErrors.includes(errMsg)) {
+        validationErrors.push(errMsg);
+      }
       return new Decimal(0);
     }
     return amount.mul(rateDec);
@@ -209,7 +289,8 @@ export class LandedCostEngine {
     baseCurrency: string,
     method: AllocationMethod,
     skuLines: SKULineInput[],
-    merchTotalsBase: Map<string, Decimal>
+    merchTotalsBase: Map<string, Decimal>,
+    targetSkuLineId?: string
   ): Map<string, Decimal> {
     const roundedTotal = roundCurr(totalChargeBase, baseCurrency);
     const result = new Map<string, Decimal>();
@@ -217,6 +298,23 @@ export class LandedCostEngine {
     if (roundedTotal.eq(0) || skuLines.length === 0) {
       for (const line of skuLines) {
         result.set(line.lineId, new Decimal(0));
+      }
+      return result;
+    }
+
+    if (method === AllocationMethod.DIRECT_SKU) {
+      if (!targetSkuLineId) {
+        throw new Error('Direct SKU allocation requires targetSkuLineId.');
+      }
+      const matched = skuLines.find((l) => l.lineId === targetSkuLineId);
+      if (!matched) {
+        throw new Error(`Direct SKU targetSkuLineId '${targetSkuLineId}' not found in SKU lines.`);
+      }
+      for (const line of skuLines) {
+        result.set(
+          line.lineId,
+          line.lineId === targetSkuLineId ? roundedTotal : new Decimal(0)
+        );
       }
       return result;
     }
@@ -259,7 +357,6 @@ export class LandedCostEngine {
 
     const remainder = roundedTotal.sub(allocatedSum);
     if (!remainder.eq(0)) {
-      // Deterministic assignment to largest weight line (tie-breaker: lexicographically largest lineId)
       let targetLine = skuLines[0];
       for (let i = 1; i < skuLines.length; i++) {
         const curr = skuLines[i];
@@ -296,6 +393,12 @@ export class LandedCostEngine {
       [InputClassification.MISSING]: 0,
     };
 
+    if (!isValidIsoDate(scenario.calculationDate)) {
+      validationErrors.push(
+        `INVALID_CALCULATION_DATE: calculationDate '${scenario.calculationDate}' is not a valid YYYY-MM-DD date.`
+      );
+    }
+
     const recordProvenance = (itemLabel: string, prov: ProvenanceMeta) => {
       provenanceCounts[prov.classification] = (provenanceCounts[prov.classification] ?? 0) + 1;
       if (prov.classification === InputClassification.USER_ASSUMPTION) {
@@ -311,40 +414,114 @@ export class LandedCostEngine {
       }
     };
 
-    // 1. Index FX rates
-    const fxMap = new Map<string, FXRateEntry>();
-    for (const fx of scenario.fxRates) {
-      fxMap.set(`${fx.fromCurrency.toUpperCase()}->${fx.toCurrency.toUpperCase()}`, fx);
-      recordProvenance(`FX:${fx.fromCurrency}->${fx.toCurrency}`, fx.provenance);
+    // Resolve UAE Importer VAT treatment
+    const vatTreatment: ImporterVatTreatment =
+      scenario.importerVatTreatment ??
+      (scenario.recoverableVat
+        ? ImporterVatTreatment.UAE_VAT_REGISTERED_BORDER_CASH_RECOVERABLE
+        : ImporterVatTreatment.NON_REGISTERED_NON_RECOVERABLE);
+
+    if (
+      (vatTreatment === ImporterVatTreatment.UAE_VAT_REGISTERED_REVERSE_CHARGE ||
+        vatTreatment === ImporterVatTreatment.UAE_VAT_REGISTERED_BORDER_CASH_RECOVERABLE) &&
+      scenario.importerTrn !== undefined &&
+      scenario.importerTrn.trim() === ''
+    ) {
+      validationErrors.push(
+        'MISSING_IMPORTER_TRN: UAE VAT-registered treatment selected but importerTrn is empty.'
+      );
     }
 
-    // 2. Validate SKU lines and compute base-currency merchandise totals
+    // 1. Index FX rates by purpose (BOTH, COMMERCIAL, CUSTOMS)
+    const fxMap = new Map<string, FXRateEntry>();
+    const checkedFxKeys = new Set<string>();
+    for (const fx of scenario.fxRates) {
+      const purpose: FXRatePurpose = fx.ratePurpose ?? 'BOTH';
+      const key = `${fx.fromCurrency.toUpperCase().trim()}->${fx.toCurrency.toUpperCase().trim()}:${purpose}`;
+      fxMap.set(key, fx);
+      recordProvenance(`FX:${fx.fromCurrency}->${fx.toCurrency}(${purpose})`, fx.provenance);
+    }
+
+    // 2. Validate SKU lines and compute base-currency merchandise totals (Commercial vs Customs FX)
     if (scenario.skuLines.length === 0) {
       validationErrors.push('EMPTY_SHIPMENT: Scenario must contain at least one SKU line.');
     }
 
-    const merchTotalsBase = new Map<string, Decimal>();
+    const seenLineIds = new Set<string>();
+    const merchTotalsCommercialBase = new Map<string, Decimal>();
+    const merchTotalsCustomsBase = new Map<string, Decimal>();
+
     for (const line of scenario.skuLines) {
+      if (seenLineIds.has(line.lineId)) {
+        validationErrors.push(`DUPLICATE_SKU_LINE_ID: Duplicate SKU lineId '${line.lineId}'.`);
+      }
+      seenLineIds.add(line.lineId);
+
       recordProvenance(`SKU_PRICE:${line.skuCode}`, line.priceProvenance);
       if (!line.hsCodeVerified) {
         validationErrors.push(
           `UNVERIFIED_HS_CODE: SKU ${line.skuCode} has unverified HS code '${line.hsCode}'.`
         );
       }
-      const qty = toDec(line.quantity);
+      if (
+        line.restrictedOrPermitRequired &&
+        (!line.permitReference || line.permitReference.trim() === '')
+      ) {
+        validationErrors.push(
+          `MISSING_IMPORT_PERMIT: SKU ${line.skuCode} requires an import permit/NOC but permitReference is missing.`
+        );
+      }
+
+      let qty = new Decimal(0);
+      try {
+        qty = toDec(line.quantity);
+      } catch {
+        validationErrors.push(`INVALID_QUANTITY: SKU ${line.skuCode} quantity is malformed.`);
+      }
       if (qty.lte(0)) {
         validationErrors.push(`INVALID_QUANTITY: SKU ${line.skuCode} quantity must be > 0.`);
       }
-      const unitPrice = toDec(line.unitSupplierPrice);
+
+      let unitPrice = new Decimal(0);
+      try {
+        unitPrice = toDec(line.unitSupplierPrice);
+      } catch {
+        validationErrors.push(`INVALID_UNIT_PRICE: SKU ${line.skuCode} unit price is malformed.`);
+      }
+      if (unitPrice.lte(0)) {
+        validationErrors.push(`INVALID_UNIT_PRICE: SKU ${line.skuCode} unit price must be > 0.`);
+      }
+
       const lineMerchOrig = qty.mul(unitPrice);
-      const lineMerchBase = this.convertCurrency(
+      const lineMerchCommercial = this.convertCurrency(
         lineMerchOrig,
         line.supplierCurrency,
         scenario.baseCurrency,
+        'COMMERCIAL',
         fxMap,
-        validationErrors
+        scenario.calculationDate,
+        validationErrors,
+        checkedFxKeys
       );
-      merchTotalsBase.set(line.lineId, roundCurr(lineMerchBase, scenario.baseCurrency));
+      const lineMerchCustoms = this.convertCurrency(
+        lineMerchOrig,
+        line.supplierCurrency,
+        scenario.baseCurrency,
+        'CUSTOMS',
+        fxMap,
+        scenario.calculationDate,
+        validationErrors,
+        checkedFxKeys
+      );
+
+      merchTotalsCommercialBase.set(
+        line.lineId,
+        roundCurr(lineMerchCommercial, scenario.baseCurrency)
+      );
+      merchTotalsCustomsBase.set(
+        line.lineId,
+        roundCurr(lineMerchCustoms, scenario.baseCurrency)
+      );
     }
 
     // 3. Evaluate Incoterms 2020 & prevent double-counting on charge lines
@@ -363,7 +540,13 @@ export class LandedCostEngine {
       perLineCustomsAddableFob.set(line.lineId, new Decimal(0));
     }
 
+    const seenChargeIds = new Set<string>();
     for (const charge of scenario.chargeLines) {
+      if (seenChargeIds.has(charge.chargeId)) {
+        validationErrors.push(`DUPLICATE_CHARGE_ID: Duplicate chargeId '${charge.chargeId}'.`);
+      }
+      seenChargeIds.add(charge.chargeId);
+
       recordProvenance(`CHARGE:${charge.name}`, charge.provenance);
 
       if (charge.treatment === ChargeTreatment.INCLUDED_IN_UNIT_PRICE) {
@@ -387,52 +570,108 @@ export class LandedCostEngine {
       }
 
       if (incotermSpec.sellerIncludedCategories.includes(charge.category)) {
+        if (
+          charge.contractualOverrideApproved &&
+          charge.provenance.overrideReason &&
+          charge.provenance.overrideReason.trim().length > 0
+        ) {
+          auditLog.push({
+            event: 'INCOTERM_CONTRACTUAL_OVERRIDE_APPROVED',
+            chargeId: charge.chargeId,
+            name: charge.name,
+            reason: `Contractual exception under ${scenario.incoterm}: ${charge.provenance.overrideReason}`,
+          });
+          warnings.push(
+            `INCOTERM_OVERRIDE_USED: Charge '${charge.name}' (${charge.category}) overridden under ${scenario.incoterm} (${charge.provenance.overrideReason}).`
+          );
+        } else {
+          validationErrors.push(
+            `INCOTERM_DOUBLE_COUNT_RISK: Charge '${charge.name}' (${charge.category}) is marked BUYER_PAYS_SEPARATELY under ${scenario.incoterm}, where seller is contractually responsible. Verify contract or change treatment/Incoterm.`
+          );
+        }
+      }
+
+      let chargeAmount = new Decimal(0);
+      try {
+        chargeAmount = toDec(charge.amount);
+      } catch {
+        validationErrors.push(`INVALID_CHARGE_AMOUNT: Charge '${charge.name}' amount is malformed.`);
+      }
+      if (chargeAmount.lt(0)) {
         validationErrors.push(
-          `INCOTERM_DOUBLE_COUNT_RISK: Charge '${charge.name}' (${charge.category}) is marked BUYER_PAYS_SEPARATELY under ${scenario.incoterm}, where seller is contractually responsible. Verify contract or change treatment/Incoterm.`
+          `INVALID_CHARGE_AMOUNT: Charge '${charge.name}' amount cannot be negative.`
         );
       }
 
-      const chargeAmount = toDec(charge.amount);
-      const chargeBase = this.convertCurrency(
+      const chargeCommercialBase = this.convertCurrency(
         chargeAmount,
         charge.currency,
         scenario.baseCurrency,
+        'COMMERCIAL',
         fxMap,
-        validationErrors
+        scenario.calculationDate,
+        validationErrors,
+        checkedFxKeys
       );
 
-      let allocatedMap: Map<string, Decimal>;
+      const chargeCustomsBase = this.convertCurrency(
+        chargeAmount,
+        charge.currency,
+        scenario.baseCurrency,
+        'CUSTOMS',
+        fxMap,
+        scenario.calculationDate,
+        validationErrors,
+        checkedFxKeys
+      );
+
+      let allocatedCommercialMap: Map<string, Decimal>;
+      let allocatedCustomsMap: Map<string, Decimal>;
       try {
-        allocatedMap = this.allocateChargePennyExact(
-          chargeBase,
+        allocatedCommercialMap = this.allocateChargePennyExact(
+          chargeCommercialBase,
           scenario.baseCurrency,
           charge.allocationMethod,
           scenario.skuLines,
-          merchTotalsBase
+          merchTotalsCommercialBase,
+          charge.targetSkuLineId
+        );
+        allocatedCustomsMap = this.allocateChargePennyExact(
+          chargeCustomsBase,
+          scenario.baseCurrency,
+          charge.allocationMethod,
+          scenario.skuLines,
+          merchTotalsCustomsBase,
+          charge.targetSkuLineId
         );
       } catch (err) {
         validationErrors.push(
           `ALLOCATION_ERROR: Charge '${charge.name}': ${err instanceof Error ? err.message : String(err)}`
         );
-        allocatedMap = new Map(scenario.skuLines.map((l) => [l.lineId, new Decimal(0)]));
+        allocatedCommercialMap = new Map(scenario.skuLines.map((l) => [l.lineId, new Decimal(0)]));
+        allocatedCustomsMap = new Map(scenario.skuLines.map((l) => [l.lineId, new Decimal(0)]));
       }
 
       for (const line of scenario.skuLines) {
         const lid = line.lineId;
-        const amt = allocatedMap.get(lid) ?? new Decimal(0);
+        const amtComm = allocatedCommercialMap.get(lid) ?? new Decimal(0);
+        const amtCust = allocatedCustomsMap.get(lid) ?? new Decimal(0);
         const catMap = perLineCategoryAlloc.get(lid)!;
         const prevCat = catMap.get(charge.category) ?? new Decimal(0);
-        catMap.set(charge.category, roundCurr(prevCat.add(amt), scenario.baseCurrency));
+        catMap.set(charge.category, roundCurr(prevCat.add(amtComm), scenario.baseCurrency));
 
         if (CIF_CUSTOMS_ADDABLE_CATEGORIES.has(charge.category)) {
           perLinePreImport.set(
             lid,
-            roundCurr((perLinePreImport.get(lid) ?? new Decimal(0)).add(amt), scenario.baseCurrency)
+            roundCurr(
+              (perLinePreImport.get(lid) ?? new Decimal(0)).add(amtComm),
+              scenario.baseCurrency
+            )
           );
           perLineCustomsAddableCif.set(
             lid,
             roundCurr(
-              (perLineCustomsAddableCif.get(lid) ?? new Decimal(0)).add(amt),
+              (perLineCustomsAddableCif.get(lid) ?? new Decimal(0)).add(amtCust),
               scenario.baseCurrency
             )
           );
@@ -440,7 +679,7 @@ export class LandedCostEngine {
             perLineCustomsAddableFob.set(
               lid,
               roundCurr(
-                (perLineCustomsAddableFob.get(lid) ?? new Decimal(0)).add(amt),
+                (perLineCustomsAddableFob.get(lid) ?? new Decimal(0)).add(amtCust),
                 scenario.baseCurrency
               )
             );
@@ -449,7 +688,7 @@ export class LandedCostEngine {
           perLinePostImport.set(
             lid,
             roundCurr(
-              (perLinePostImport.get(lid) ?? new Decimal(0)).add(amt),
+              (perLinePostImport.get(lid) ?? new Decimal(0)).add(amtComm),
               scenario.baseCurrency
             )
           );
@@ -457,8 +696,18 @@ export class LandedCostEngine {
       }
     }
 
-    // 4. Evaluate Tariff Rules, Customs Valuation, Duties, Excise, MPF, and VAT per SKU Line
+    // 4. Evaluate Tariff Rules, Customs Valuation, Duties, and UAE Import VAT per SKU Line
     const skuResults: SKULineResult[] = [];
+    const appliedRulesSnapshot: {
+      lineId: string;
+      ruleId: string;
+      adValoremDutyRate: string;
+      vatRate: string;
+      effectiveFrom?: string;
+      effectiveTo?: string;
+      sourceDate: string;
+    }[] = [];
+
     const totalFixedOverhead = toDec(scenario.fixedOverheadAllocationBase || '0');
 
     let totalMerch = new Decimal(0);
@@ -469,6 +718,7 @@ export class LandedCostEngine {
     let totalMpf = new Decimal(0);
     let totalVat = new Decimal(0);
     let totalRecVat = new Decimal(0);
+    let totalDefRevVat = new Decimal(0);
     let totalNonRecVat = new Decimal(0);
     let totalEconLanded = new Decimal(0);
     let totalCashOutlay = new Decimal(0);
@@ -476,15 +726,24 @@ export class LandedCostEngine {
 
     for (const line of scenario.skuLines) {
       const lid = line.lineId;
-      const qty = toDec(line.quantity);
-      const merchBase = merchTotalsBase.get(lid) ?? new Decimal(0);
+      let qty = new Decimal(0);
+      try {
+        qty = toDec(line.quantity);
+      } catch {
+        qty = new Decimal(0);
+      }
+      const merchCommBase = merchTotalsCommercialBase.get(lid) ?? new Decimal(0);
+      const merchCustBase = merchTotalsCustomsBase.get(lid) ?? new Decimal(0);
       const preImportBase = perLinePreImport.get(lid) ?? new Decimal(0);
       const postImportBase = perLinePostImport.get(lid) ?? new Decimal(0);
+      const effectiveOrigin = (line.skuOriginCountry || scenario.originCountry)
+        .toUpperCase()
+        .trim();
 
       const { rule, errors: ruleErrors } = this.ruleRegistry.findApplicableRule(
         scenario.destinationCountry,
         line.hsCode,
-        scenario.originCountry,
+        effectiveOrigin,
         scenario.regime,
         scenario.calculationDate
       );
@@ -502,15 +761,34 @@ export class LandedCostEngine {
       if (rule !== null) {
         recordProvenance(`TARIFF_RULE:${rule.ruleId}`, rule.provenance);
         appliedRuleId = rule.ruleId;
+        appliedRulesSnapshot.push({
+          lineId: lid,
+          ruleId: rule.ruleId,
+          adValoremDutyRate: rule.adValoremDutyRate,
+          vatRate: rule.vatRate,
+          effectiveFrom: rule.provenance.effectiveFrom,
+          effectiveTo: rule.provenance.effectiveTo,
+          sourceDate: rule.provenance.sourceDate,
+        });
+
+        if (
+          (rule.requiresCertificateOfOrigin ||
+            rule.regime.toUpperCase() === 'FTA_PREFERENTIAL') &&
+          line.certificateOfOriginVerified === false
+        ) {
+          validationErrors.push(
+            `MISSING_CERTIFICATE_OF_ORIGIN: SKU ${line.skuCode} applies preferential rule ${rule.ruleId} (${rule.regime}) without a verified Certificate of Origin.`
+          );
+        }
 
         if (rule.customsValuationBasis === CustomsValuationBasis.CIF) {
           customsValueBase = roundCurr(
-            merchBase.add(perLineCustomsAddableCif.get(lid) ?? new Decimal(0)),
+            merchCustBase.add(perLineCustomsAddableCif.get(lid) ?? new Decimal(0)),
             scenario.baseCurrency
           );
         } else {
           customsValueBase = roundCurr(
-            merchBase.add(perLineCustomsAddableFob.get(lid) ?? new Decimal(0)),
+            merchCustBase.add(perLineCustomsAddableFob.get(lid) ?? new Decimal(0)),
             scenario.baseCurrency
           );
         }
@@ -523,13 +801,16 @@ export class LandedCostEngine {
         } else {
           const adValoremRate = toDec(rule.adValoremDutyRate);
           const adValoremDuty = customsValueBase.mul(adValoremRate);
-          const specificDutyOrig = qty.mul(toDec(rule.specificDutyPerUnit));
+          const specificDutyOrig = qty.mul(toDec(rule.specificDutyPerUnit || '0'));
           const specificDutyBase = this.convertCurrency(
             specificDutyOrig,
-            rule.specificDutyCurrency,
+            rule.specificDutyCurrency || scenario.baseCurrency,
             scenario.baseCurrency,
+            'CUSTOMS',
             fxMap,
-            validationErrors
+            scenario.calculationDate,
+            validationErrors,
+            checkedFxKeys
           );
           customsDutyBase = roundCurr(adValoremDuty.add(specificDutyBase), scenario.baseCurrency);
 
@@ -564,11 +845,20 @@ export class LandedCostEngine {
         }
       }
 
-      const recoverableVatBase = scenario.recoverableVat ? importVatBase : new Decimal(0);
-      const nonRecoverableVatBase = scenario.recoverableVat ? new Decimal(0) : importVatBase;
+      let recoverableVatBase = new Decimal(0);
+      let deferredReverseChargeVatBase = new Decimal(0);
+      let nonRecoverableVatBase = new Decimal(0);
+
+      if (vatTreatment === ImporterVatTreatment.UAE_VAT_REGISTERED_REVERSE_CHARGE) {
+        deferredReverseChargeVatBase = importVatBase;
+      } else if (vatTreatment === ImporterVatTreatment.UAE_VAT_REGISTERED_BORDER_CASH_RECOVERABLE) {
+        recoverableVatBase = importVatBase;
+      } else {
+        nonRecoverableVatBase = importVatBase;
+      }
 
       const economicLandedTotal = roundCurr(
-        merchBase
+        merchCommBase
           .add(preImportBase)
           .add(postImportBase)
           .add(customsDutyBase)
@@ -578,6 +868,9 @@ export class LandedCostEngine {
         scenario.baseCurrency
       );
 
+      // Under UAE Reverse Charge, import VAT is accounted on FTA return (not paid in cash at border)
+      // Under Border Cash Recoverable, import VAT is paid in cash at border and recovered later
+      // Under Non-Registered, import VAT is already inside economicLandedTotal
       const cashOutlayTotal = roundCurr(
         economicLandedTotal.add(recoverableVatBase),
         scenario.baseCurrency
@@ -620,8 +913,9 @@ export class LandedCostEngine {
         skuCode: line.skuCode,
         description: line.description,
         hsCode: line.hsCode,
+        uom: line.uom || 'EA',
         quantity: qty.toString(),
-        supplierMerchandiseTotalBase: fmtCurr(merchBase, scenario.baseCurrency),
+        supplierMerchandiseTotalBase: fmtCurr(merchCommBase, scenario.baseCurrency),
         allocatedChargesByCategoryBase: allocatedChargesByCat,
         allocatedPreImportChargesBase: fmtCurr(preImportBase, scenario.baseCurrency),
         allocatedPostImportChargesBase: fmtCurr(postImportBase, scenario.baseCurrency),
@@ -631,6 +925,7 @@ export class LandedCostEngine {
         mpfFeeBase: fmtCurr(mpfFeeBase, scenario.baseCurrency),
         importVatBase: fmtCurr(importVatBase, scenario.baseCurrency),
         recoverableVatBase: fmtCurr(recoverableVatBase, scenario.baseCurrency),
+        deferredReverseChargeVatBase: fmtCurr(deferredReverseChargeVatBase, scenario.baseCurrency),
         nonRecoverableVatBase: fmtCurr(nonRecoverableVatBase, scenario.baseCurrency),
         economicLandedCostTotalBase: fmtCurr(economicLandedTotal, scenario.baseCurrency),
         cashOutlayTotalBase: fmtCurr(cashOutlayTotal, scenario.baseCurrency),
@@ -644,7 +939,7 @@ export class LandedCostEngine {
         appliedRuleId,
       });
 
-      totalMerch = totalMerch.add(merchBase);
+      totalMerch = totalMerch.add(merchCommBase);
       totalCharges = totalCharges.add(preImportBase).add(postImportBase);
       totalCustomsVal = totalCustomsVal.add(customsValueBase);
       totalDuty = totalDuty.add(customsDutyBase);
@@ -652,6 +947,7 @@ export class LandedCostEngine {
       totalMpf = totalMpf.add(mpfFeeBase);
       totalVat = totalVat.add(importVatBase);
       totalRecVat = totalRecVat.add(recoverableVatBase);
+      totalDefRevVat = totalDefRevVat.add(deferredReverseChargeVatBase);
       totalNonRecVat = totalNonRecVat.add(nonRecoverableVatBase);
       totalEconLanded = totalEconLanded.add(economicLandedTotal);
       totalCashOutlay = totalCashOutlay.add(cashOutlayTotal);
@@ -679,11 +975,50 @@ export class LandedCostEngine {
       status = CalculationStatus.VALID;
     }
 
-    // 8. Deterministic SHA-256 Audit Hash
+    // 8. Full-Input Tamper-Evident SHA-256 Calculation Fingerprint (Fixes DEF-01)
     const hashPayload = {
       engine_version: LandedCostEngine.ENGINE_VERSION,
       scenario_id: scenario.scenarioId,
       calculation_date: scenario.calculationDate,
+      base_currency: scenario.baseCurrency,
+      origin_country: scenario.originCountry,
+      destination_country: scenario.destinationCountry,
+      regime: scenario.regime,
+      incoterm: scenario.incoterm,
+      importer_vat_treatment: vatTreatment,
+      importer_trn: scenario.importerTrn ?? '',
+      fixed_overhead_allocation_base: scenario.fixedOverheadAllocationBase,
+      sku_inputs: scenario.skuLines.map((s) => ({
+        lineId: s.lineId,
+        skuCode: s.skuCode,
+        hsCode: s.hsCode,
+        hsCodeVerified: s.hsCodeVerified,
+        quantity: s.quantity,
+        unitSupplierPrice: s.unitSupplierPrice,
+        supplierCurrency: s.supplierCurrency,
+        unitGrossWeightKg: s.unitGrossWeightKg,
+        unitVolumeCbm: s.unitVolumeCbm,
+        targetSellingPriceBase: s.targetSellingPriceBase,
+        skuOriginCountry: s.skuOriginCountry ?? '',
+        certificateOfOriginVerified: s.certificateOfOriginVerified ?? true,
+      })),
+      charge_inputs: scenario.chargeLines.map((c) => ({
+        chargeId: c.chargeId,
+        category: c.category,
+        amount: c.amount,
+        currency: c.currency,
+        treatment: c.treatment,
+        allocationMethod: c.allocationMethod,
+        targetSkuLineId: c.targetSkuLineId ?? '',
+      })),
+      fx_snapshot: scenario.fxRates.map((f) => ({
+        fromCurrency: f.fromCurrency,
+        toCurrency: f.toCurrency,
+        rate: f.rate,
+        ratePurpose: f.ratePurpose ?? 'BOTH',
+        sourceDate: f.provenance.sourceDate,
+      })),
+      applied_rules: appliedRulesSnapshot,
       status,
       total_economic_landed_cost_base: fmtCurr(totalEconLanded, scenario.baseCurrency),
       total_cash_outlay_base: fmtCurr(totalCashOutlay, scenario.baseCurrency),
@@ -700,6 +1035,7 @@ export class LandedCostEngine {
       status,
       baseCurrency: scenario.baseCurrency,
       incoterm: scenario.incoterm,
+      importerVatTreatment: vatTreatment,
       supplierName: scenario.supplierName,
       originCountry: scenario.originCountry,
       destinationCountry: scenario.destinationCountry,
@@ -711,6 +1047,7 @@ export class LandedCostEngine {
       totalMpfBase: fmtCurr(totalMpf, scenario.baseCurrency),
       totalImportVatBase: fmtCurr(totalVat, scenario.baseCurrency),
       totalRecoverableVatBase: fmtCurr(totalRecVat, scenario.baseCurrency),
+      totalDeferredReverseChargeVatBase: fmtCurr(totalDefRevVat, scenario.baseCurrency),
       totalNonRecoverableVatBase: fmtCurr(totalNonRecVat, scenario.baseCurrency),
       totalEconomicLandedCostBase: fmtCurr(totalEconLanded, scenario.baseCurrency),
       totalCashOutlayBase: fmtCurr(totalCashOutlay, scenario.baseCurrency),
@@ -762,8 +1099,14 @@ export class LandedCostEngine {
 
     const expectedDelay = Math.max(0, rp.leadTimeDaysP95 - rp.leadTimeDaysExpected);
     const dailyCost = toDec(rp.dailyHoldingOrStockoutCostBase || '0');
-    const delayPenalty = roundCurr(new Decimal(expectedDelay).mul(dailyCost), scenario.baseCurrency);
-    const riskAdjustedLanded = roundCurr(totalEconLanded.add(delayPenalty), scenario.baseCurrency);
+    const delayPenalty = roundCurr(
+      new Decimal(expectedDelay).mul(dailyCost),
+      scenario.baseCurrency
+    );
+    const riskAdjustedLanded = roundCurr(
+      totalEconLanded.add(delayPenalty),
+      scenario.baseCurrency
+    );
 
     return {
       compositeRiskScore: fmtCurr(compositeScore, scenario.baseCurrency),
@@ -842,6 +1185,7 @@ export class ScenarioComparatorAndSensitivityEngine {
         allocatedChargesBase: r.totalAllocatedChargesBase,
         dutyAndExciseBase: fmtCurr(dutyExciseMpf, r.baseCurrency),
         recoverableVatBase: r.totalRecoverableVatBase,
+        deferredReverseChargeVatBase: r.totalDeferredReverseChargeVatBase,
         nonRecoverableVatBase: r.totalNonRecoverableVatBase,
         economicLandedCostBase: r.totalEconomicLandedCostBase,
         cashOutlayBase: r.totalCashOutlayBase,
@@ -850,13 +1194,57 @@ export class ScenarioComparatorAndSensitivityEngine {
         delayPenaltyBase: r.riskResult.expectedDelayPenaltyBase,
         riskAdjustedLandedCostBase: r.riskResult.riskAdjustedTotalLandedCostBase,
         deltaVsLowestEconomicBase: deltaVsBest,
+        assumptionCount:
+          (r.provenanceSummary[InputClassification.USER_ASSUMPTION] ?? 0) +
+          (r.provenanceSummary[InputClassification.SOURCED_ESTIMATE] ?? 0),
         deterministicHash: r.deterministicHash,
       };
     });
 
+    const tradeOffNarrative: string[] = [];
+    if (bestEconomic && bestRiskAdj) {
+      const curr = bestEconomic.baseCurrency;
+      if (bestEconomic.scenarioId === bestRiskAdj.scenarioId) {
+        tradeOffNarrative.push(
+          `${bestEconomic.supplierName} (${bestEconomic.incoterm}, ${bestEconomic.originCountry}) leads on both Economic Landed Cost (${formatDisplayMoney(bestEconomic.totalEconomicLandedCostBase, curr)} ${curr}) and Risk-Adjusted Cost (${formatDisplayMoney(bestEconomic.riskResult.riskAdjustedTotalLandedCostBase, curr)} ${curr}).`
+        );
+      } else {
+        const econSpread = fmtCurr(
+          toDec(bestRiskAdj.totalEconomicLandedCostBase).sub(
+            toDec(bestEconomic.totalEconomicLandedCostBase)
+          ),
+          curr
+        );
+        const riskAdvantage = fmtCurr(
+          toDec(bestEconomic.riskResult.riskAdjustedTotalLandedCostBase).sub(
+            toDec(bestRiskAdj.riskResult.riskAdjustedTotalLandedCostBase)
+          ),
+          curr
+        );
+        tradeOffNarrative.push(
+          `Trade-off split: ${bestEconomic.supplierName} (${bestEconomic.incoterm}) has the lowest pure Economic Landed Cost (${formatDisplayMoney(bestEconomic.totalEconomicLandedCostBase, curr)} ${curr}), but carries ${bestEconomic.riskResult.expectedDelayDays} P95 delay days (+${formatDisplayMoney(bestEconomic.riskResult.expectedDelayPenaltyBase, curr)} ${curr} delay penalty).`
+        );
+        tradeOffNarrative.push(
+          `${bestRiskAdj.supplierName} (${bestRiskAdj.incoterm}) costs +${formatDisplayMoney(econSpread, curr)} ${curr} more in pure landed cost, yet saves ${formatDisplayMoney(riskAdvantage, curr)} ${curr} on a risk-adjusted basis due to shorter lead-time variance (${bestRiskAdj.riskResult.expectedDelayDays} P95 delay days) and duty regime advantages.`
+        );
+      }
+
+      const blockedCount = results.length - validResults.length;
+      if (blockedCount > 0) {
+        tradeOffNarrative.push(
+          `Compliance qualification: ${blockedCount} scenario(s) are currently BLOCKED due to missing/stale tariff rules, unverified HS codes, or Incoterm double-counting and are excluded from recommendation ranking.`
+        );
+      }
+    } else {
+      tradeOffNarrative.push(
+        'All evaluated scenarios currently have compliance blocks. Resolve missing or expired tariff rules and verify HS codes to generate a recommendation.'
+      );
+    }
+
     return {
       recommendedLowestLandedCostScenario: bestEconomic ? bestEconomic.scenarioId : null,
       recommendedLowestRiskAdjustedScenario: bestRiskAdj ? bestRiskAdj.scenarioId : null,
+      tradeOffNarrative,
       scenarios: comparisonRows,
       detailedResults: results,
     };
@@ -870,13 +1258,73 @@ export class ScenarioComparatorAndSensitivityEngine {
       quantityShockPct: '-0.20',
       delayExtraDays: 7,
       priceShockPct: '-0.05',
-    }
+    },
+    allScenarios?: ScenarioInput[]
   ): SensitivityRow[] {
     const baselineRes = this.engine.evaluateScenario(baseScenario);
+    const curr = baseScenario.baseCurrency;
+
+    // Gate 17: Block sensitivity runs if the baseline scenario is non-compliant
+    if (baselineRes.status === CalculationStatus.BLOCKED_MISSING_OR_STALE_RULES) {
+      return [
+        {
+          id: 'blocked_baseline',
+          parameter: 'Sensitivity Blocked — Non-Compliant Baseline Scenario',
+          blocked: true,
+          blockReason:
+            baselineRes.validationErrors[0] ||
+            'Baseline scenario has compliance validation errors.',
+          newEconomicLandedCost: fmtCurr(new Decimal(0), curr),
+          landedCostImpact: fmtCurr(new Decimal(0), curr),
+          newGrossMargin: fmtCurr(new Decimal(0), curr),
+          marginImpact: fmtCurr(new Decimal(0), curr),
+          marginNote: 'Resolve compliance blocks before running shock sensitivity.',
+          skuUnitCostDeltas: [],
+        },
+      ];
+    }
+
     const baseLanded = toDec(baselineRes.totalEconomicLandedCostBase);
     const baseMargin = toDec(baselineRes.totalGrossMarginBase);
     const baseRiskAdj = toDec(baselineRes.riskResult.riskAdjustedTotalLandedCostBase);
-    const curr = baseScenario.baseCurrency;
+
+    const buildSkuDeltas = (shockedRes: ScenarioResult): SensitivitySkuUnitDelta[] => {
+      return baselineRes.skuResults.map((baseSku) => {
+        const shockedSku = shockedRes.skuResults.find((s) => s.lineId === baseSku.lineId);
+        const bCost = toDec(baseSku.landedUnitCostBase);
+        const sCost = shockedSku ? toDec(shockedSku.landedUnitCostBase) : bCost;
+        return {
+          skuCode: baseSku.skuCode,
+          baselineUnitCost: fmtUnit(bCost),
+          shockedUnitCost: fmtUnit(sCost),
+          deltaUnitCost: fmtUnit(sCost.sub(bCost)),
+        };
+      });
+    };
+
+    const checkRankingFlip = (
+      shockedScenario: ScenarioInput,
+      useRiskAdjusted = false
+    ): { flipsPreferredScenario: boolean; newPreferredScenarioId?: string } => {
+      if (!allScenarios || allScenarios.length < 2) {
+        return { flipsPreferredScenario: false };
+      }
+      const baselineComparison = this.compareScenarios(allScenarios);
+      const substituted = allScenarios.map((s) =>
+        s.scenarioId === baseScenario.scenarioId ? shockedScenario : s
+      );
+      const shockedComparison = this.compareScenarios(substituted);
+      const beforeBest = useRiskAdjusted
+        ? baselineComparison.recommendedLowestRiskAdjustedScenario
+        : baselineComparison.recommendedLowestLandedCostScenario;
+      const afterBest = useRiskAdjusted
+        ? shockedComparison.recommendedLowestRiskAdjustedScenario
+        : shockedComparison.recommendedLowestLandedCostScenario;
+      if (beforeBest && afterBest && beforeBest !== afterBest) {
+        return { flipsPreferredScenario: true, newPreferredScenarioId: afterBest };
+      }
+      return { flipsPreferredScenario: false, newPreferredScenarioId: afterBest ?? undefined };
+    };
 
     const fxShock = toDec(params.fxShockPct);
     const freightShock = toDec(params.freightShockPct);
@@ -885,23 +1333,29 @@ export class ScenarioComparatorAndSensitivityEngine {
 
     const rows: SensitivityRow[] = [];
 
-    // 1. FX Shock
+    // 1. FX Shock (single exposure: FX rates only)
     const shockedFx: FXRateEntry[] = baseScenario.fxRates.map((fx) => ({
       ...fx,
       rate: toDec(fx.rate).mul(new Decimal(1).add(fxShock)).toFixed(6, Decimal.ROUND_HALF_UP),
     }));
-    const resFx = this.engine.evaluateScenario({ ...baseScenario, fxRates: shockedFx });
+    const scenFx = { ...baseScenario, fxRates: shockedFx };
+    const resFx = this.engine.evaluateScenario(scenFx);
+    const flipFx = checkRankingFlip(scenFx, false);
     const fxPctLabel = fxShock.mul(100).toDecimalPlaces(1).toString();
     rows.push({
       id: 'fx_shock',
       parameter: `FX Rate ${fxShock.gte(0) ? '+' : ''}${fxPctLabel}%`,
+      blocked: false,
       newEconomicLandedCost: resFx.totalEconomicLandedCostBase,
       landedCostImpact: fmtCurr(toDec(resFx.totalEconomicLandedCostBase).sub(baseLanded), curr),
       newGrossMargin: resFx.totalGrossMarginBase,
       marginImpact: fmtCurr(toDec(resFx.totalGrossMarginBase).sub(baseMargin), curr),
+      flipsPreferredScenario: flipFx.flipsPreferredScenario,
+      newPreferredScenarioId: flipFx.newPreferredScenarioId,
+      skuUnitCostDeltas: buildSkuDeltas(resFx),
     });
 
-    // 2. Main Freight Shock
+    // 2. Main Freight Shock (single exposure: MAIN_FREIGHT charge lines only)
     const shockedCharges = baseScenario.chargeLines.map((c) =>
       c.category === ChargeCategory.MAIN_FREIGHT
         ? {
@@ -910,37 +1364,51 @@ export class ScenarioComparatorAndSensitivityEngine {
           }
         : c
     );
-    const resFr = this.engine.evaluateScenario({ ...baseScenario, chargeLines: shockedCharges });
+    const scenFr = { ...baseScenario, chargeLines: shockedCharges };
+    const resFr = this.engine.evaluateScenario(scenFr);
+    const flipFr = checkRankingFlip(scenFr, false);
     const frPctLabel = freightShock.mul(100).toDecimalPlaces(1).toString();
     rows.push({
       id: 'freight_shock',
       parameter: `Main Freight ${freightShock.gte(0) ? '+' : ''}${frPctLabel}%`,
+      blocked: false,
       newEconomicLandedCost: resFr.totalEconomicLandedCostBase,
       landedCostImpact: fmtCurr(toDec(resFr.totalEconomicLandedCostBase).sub(baseLanded), curr),
       newGrossMargin: resFr.totalGrossMarginBase,
       marginImpact: fmtCurr(toDec(resFr.totalGrossMarginBase).sub(baseMargin), curr),
+      flipsPreferredScenario: flipFr.flipsPreferredScenario,
+      newPreferredScenarioId: flipFr.newPreferredScenarioId,
+      skuUnitCostDeltas: buildSkuDeltas(resFr),
     });
 
-    // 3. Shipment Quantity Shock
+    // 3. Shipment Quantity Shock (single exposure: SKU quantities only)
     const shockedSkusQty = baseScenario.skuLines.map((sku) => {
       const nextQty = Decimal.max(
         new Decimal(1),
-        toDec(sku.quantity).mul(new Decimal(1).add(qtyShock)).toDecimalPlaces(0, Decimal.ROUND_HALF_UP)
+        toDec(sku.quantity)
+          .mul(new Decimal(1).add(qtyShock))
+          .toDecimalPlaces(0, Decimal.ROUND_HALF_UP)
       );
       return { ...sku, quantity: nextQty.toString() };
     });
-    const resQty = this.engine.evaluateScenario({ ...baseScenario, skuLines: shockedSkusQty });
+    const scenQty = { ...baseScenario, skuLines: shockedSkusQty };
+    const resQty = this.engine.evaluateScenario(scenQty);
+    const flipQty = checkRankingFlip(scenQty, false);
     const qtyPctLabel = qtyShock.mul(100).toDecimalPlaces(1).toString();
     rows.push({
       id: 'quantity_shock',
       parameter: `Shipment Quantity ${qtyShock.gte(0) ? '+' : ''}${qtyPctLabel}%`,
+      blocked: false,
       newEconomicLandedCost: resQty.totalEconomicLandedCostBase,
       landedCostImpact: fmtCurr(toDec(resQty.totalEconomicLandedCostBase).sub(baseLanded), curr),
       newGrossMargin: resQty.totalGrossMarginBase,
       marginImpact: fmtCurr(toDec(resQty.totalGrossMarginBase).sub(baseMargin), curr),
+      flipsPreferredScenario: flipQty.flipsPreferredScenario,
+      newPreferredScenarioId: flipQty.newPreferredScenarioId,
+      skuUnitCostDeltas: buildSkuDeltas(resQty),
     });
 
-    // 4. Selling Price Shock
+    // 4. Selling Price Shock (single exposure: targetSellingPriceBase only)
     const shockedSkusPrice = baseScenario.skuLines.map((sku) => ({
       ...sku,
       targetSellingPriceBase: fmtCurr(
@@ -948,28 +1416,35 @@ export class ScenarioComparatorAndSensitivityEngine {
         curr
       ),
     }));
-    const resPrc = this.engine.evaluateScenario({ ...baseScenario, skuLines: shockedSkusPrice });
+    const scenPrc = { ...baseScenario, skuLines: shockedSkusPrice };
+    const resPrc = this.engine.evaluateScenario(scenPrc);
     const prcPctLabel = priceShock.mul(100).toDecimalPlaces(1).toString();
     rows.push({
       id: 'price_shock',
       parameter: `Selling Price ${priceShock.gte(0) ? '+' : ''}${prcPctLabel}%`,
+      blocked: false,
       newEconomicLandedCost: resPrc.totalEconomicLandedCostBase,
       landedCostImpact: fmtCurr(toDec(resPrc.totalEconomicLandedCostBase).sub(baseLanded), curr),
       newGrossMargin: resPrc.totalGrossMarginBase,
       marginImpact: fmtCurr(toDec(resPrc.totalGrossMarginBase).sub(baseMargin), curr),
+      flipsPreferredScenario: false,
+      skuUnitCostDeltas: buildSkuDeltas(resPrc),
     });
 
-    // 5. Route Delay Shock
-    const resDly = this.engine.evaluateScenario({
+    // 5. Route Delay Shock (single exposure: P95 lead time delay days only)
+    const scenDly = {
       ...baseScenario,
       riskProfile: {
         ...baseScenario.riskProfile,
         leadTimeDaysP95: baseScenario.riskProfile.leadTimeDaysP95 + params.delayExtraDays,
       },
-    });
+    };
+    const resDly = this.engine.evaluateScenario(scenDly);
+    const flipDly = checkRankingFlip(scenDly, true);
     rows.push({
       id: 'delay_shock',
       parameter: `Route Delay +${params.delayExtraDays} Days (Risk-Adjusted)`,
+      blocked: false,
       newEconomicLandedCost: resDly.riskResult.riskAdjustedTotalLandedCostBase,
       landedCostImpact: fmtCurr(
         toDec(resDly.riskResult.riskAdjustedTotalLandedCostBase).sub(baseRiskAdj),
@@ -978,9 +1453,134 @@ export class ScenarioComparatorAndSensitivityEngine {
       newGrossMargin: resDly.totalGrossMarginBase,
       marginImpact: fmtCurr(new Decimal(0), curr),
       marginNote: 'Impacts risk-adjusted holding cost',
+      flipsPreferredScenario: flipDly.flipsPreferredScenario,
+      newPreferredScenarioId: flipDly.newPreferredScenarioId,
+      skuUnitCostDeltas: buildSkuDeltas(resDly),
     });
 
     return rows;
+  }
+
+  reconcileEstimatedVsActual(
+    scenario: ScenarioInput,
+    estimatedResult: ScenarioResult,
+    actual: ActualSettlementRecord
+  ): VarianceReconciliationReport {
+    const curr = scenario.baseCurrency;
+
+    const estPreImport = estimatedResult.skuResults.reduce(
+      (acc, r) => acc.add(toDec(r.allocatedPreImportChargesBase)),
+      new Decimal(0)
+    );
+    const estPostImport = estimatedResult.skuResults.reduce(
+      (acc, r) => acc.add(toDec(r.allocatedPostImportChargesBase)),
+      new Decimal(0)
+    );
+
+    const buildLine = (
+      categoryLabel: string,
+      estDec: Decimal,
+      actDec: Decimal
+    ): VarianceLineComparison => {
+      const variance = roundCurr(actDec.sub(estDec), curr);
+      const pct = estDec.gt(0)
+        ? variance.div(estDec).mul(100).toFixed(2, Decimal.ROUND_HALF_UP)
+        : '0.00';
+      return {
+        categoryLabel,
+        estimatedBase: fmtCurr(estDec, curr),
+        actualBase: fmtCurr(actDec, curr),
+        varianceBase: fmtCurr(variance, curr),
+        variancePct: pct,
+        favorable: variance.lte(0),
+      };
+    };
+
+    const actMerch = toDec(actual.actualMerchandiseBase);
+    const actPre = toDec(actual.actualPreImportFreightInsuranceBase);
+    const actDuty = toDec(actual.actualCustomsDutyBase);
+    const actPost = toDec(actual.actualPostImportPortHaulageBase);
+    const actVat = toDec(actual.actualImportVatBase);
+
+    const lines: VarianceLineComparison[] = [
+      buildLine('Supplier Merchandise', toDec(estimatedResult.totalMerchandiseBase), actMerch),
+      buildLine('Pre-Import Freight & Marine Insurance', estPreImport, actPre),
+      buildLine('UAE Customs Duty Assessed (Bayan)', toDec(estimatedResult.totalDutyBase), actDuty),
+      buildLine('Post-Import Port THC, DO & Inland Haulage', estPostImport, actPost),
+      buildLine('UAE Import VAT Assessed (5%)', toDec(estimatedResult.totalImportVatBase), actVat),
+    ];
+
+    const vatTreatment = estimatedResult.importerVatTreatment;
+    const actNonRecVat =
+      vatTreatment === ImporterVatTreatment.NON_REGISTERED_NON_RECOVERABLE
+        ? actVat
+        : new Decimal(0);
+
+    const actualEconLanded = roundCurr(
+      actMerch.add(actPre).add(actDuty).add(actPost).add(actNonRecVat),
+      curr
+    );
+    const estEconLanded = toDec(estimatedResult.totalEconomicLandedCostBase);
+    const totalEconVar = roundCurr(actualEconLanded.sub(estEconLanded), curr);
+    const totalEconVarPct = estEconLanded.gt(0)
+      ? totalEconVar.div(estEconLanded).mul(100).toFixed(2, Decimal.ROUND_HALF_UP)
+      : '0.00';
+
+    const estLeadTime = scenario.riskProfile.leadTimeDaysExpected;
+    const actLeadTime = actual.actualLeadTimeDays;
+
+    return {
+      scenarioId: scenario.scenarioId,
+      bayanDeclarationNumber: actual.bayanDeclarationNumber,
+      clearanceDate: actual.clearanceDate,
+      baseCurrency: curr,
+      lines,
+      estimatedEconomicLandedBase: fmtCurr(estEconLanded, curr),
+      actualEconomicLandedBase: fmtCurr(actualEconLanded, curr),
+      totalEconomicVarianceBase: fmtCurr(totalEconVar, curr),
+      totalEconomicVariancePct: totalEconVarPct,
+      estimatedLeadTimeDays: estLeadTime,
+      actualLeadTimeDays: actLeadTime,
+      leadTimeVarianceDays: actLeadTime - estLeadTime,
+    };
+  }
+}
+
+export class OfflineSafeTariffProvider implements CustomsTariffDataProvider {
+  readonly providerId = 'UAE-ICP-MANUAL-PACK-PROVIDER';
+  readonly providerName =
+    'Controlled Local UAE Tariff Pack Provider (Offline-First Snapshot)';
+  private readonly simulateOnlineFeed: boolean;
+
+  constructor(simulateOnlineFeed = false) {
+    this.simulateOnlineFeed = simulateOnlineFeed;
+  }
+
+  isOnlineFeedAvailable(): boolean {
+    return this.simulateOnlineFeed;
+  }
+
+  fetchRulesWithOfflineFallback(localApprovedPack: TariffRule[]): {
+    rules: TariffRule[];
+    usedOfflineSnapshot: boolean;
+    fallbackReason?: string;
+  } {
+    if (!this.isOnlineFeedAvailable()) {
+      return {
+        rules: localApprovedPack.filter(
+          (r) =>
+            (r.lifecycleStatus ?? RuleLifecycleStatus.ACTIVE) === RuleLifecycleStatus.ACTIVE ||
+            r.lifecycleStatus === RuleLifecycleStatus.APPROVED
+        ),
+        usedOfflineSnapshot: true,
+        fallbackReason:
+          'External ICP / UAE API Marketplace feed is not connected in Stage 1; continuing safely with verified local tariff snapshot.',
+      };
+    }
+    return {
+      rules: localApprovedPack,
+      usedOfflineSnapshot: false,
+    };
   }
 }
 
@@ -999,19 +1599,20 @@ export class ReportExporter {
       'Status',
       'Engine Version',
       'Audit Hash',
+      'VAT Treatment',
       'Line ID',
       'SKU Code',
       'HS Code',
+      'UOM',
       'Quantity',
       'Merchandise Total',
       'Pre-Import Charges',
       'Post-Import Charges',
       'Customs Value',
       'Customs Duty',
-      'Excise Tax',
-      'MPF Fee',
       'Import VAT',
-      'Recoverable VAT',
+      'Recoverable Border VAT',
+      'Deferred Reverse-Charge VAT',
       'Non-Recoverable VAT',
       'Economic Landed Cost Total',
       'Cash Outlay Total',
@@ -1032,19 +1633,20 @@ export class ReportExporter {
           result.status,
           result.engineVersion,
           result.deterministicHash,
+          result.importerVatTreatment,
           sku.lineId,
           sku.skuCode,
           sku.hsCode,
+          sku.uom,
           sku.quantity,
           sku.supplierMerchandiseTotalBase,
           sku.allocatedPreImportChargesBase,
           sku.allocatedPostImportChargesBase,
           sku.customsValueBase,
           sku.customsDutyBase,
-          sku.exciseTaxBase,
-          sku.mpfFeeBase,
           sku.importVatBase,
           sku.recoverableVatBase,
+          sku.deferredReverseChargeVatBase,
           sku.nonRecoverableVatBase,
           sku.economicLandedCostTotalBase,
           sku.cashOutlayTotalBase,
